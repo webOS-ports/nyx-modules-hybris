@@ -19,8 +19,9 @@
  * forwards every gnss_binder_* call to it, so each member here has the meaning
  * of the gnss_binder_* function of the same name.
  *
- * init() reports a HAL it cannot find with nyx_info, not nyx_error: another
- * backend may find one, and gnss_binder.c reports the case where none does.
+ * init() reports a HAL it cannot find with nyx_info, not nyx_error: on most
+ * devices one of the two backends finds nothing, and gnss_binder.c reports
+ * the case where neither does.
  */
 
 #ifndef _GNSS_BACKEND_H_
@@ -86,6 +87,9 @@ typedef struct {
 
 /* android.hardware.gnss@1.0 to @2.1 on /dev/hwbinder: gnss_hidl.c */
 extern const gnss_backend gnss_backend_hidl;
+
+/* android.hardware.gnss AIDL, version 2 or later, on /dev/binder: gnss_aidl.c */
+extern const gnss_backend gnss_backend_aidl;
 
 G_END_DECLS
 

@@ -15,8 +15,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /*
- * Forwards gnss_binder.h to a GNSS HAL backend, the first in gnss_backends[]
- * whose init() finds its HAL. There is one so far: HIDL, in gnss_hidl.c.
+ * Picks the GNSS HAL transport and forwards gnss_binder.h to it.
+ *
+ * Vendors ship GNSS either as HIDL (android.hardware.gnss@1.0 to @2.1, on
+ * /dev/hwbinder) or as AIDL (android.hardware.gnss, on /dev/binder; version 2,
+ * the first with start and stop, came with Android 13). Which one a device
+ * has is a property of its vendor image, so it is found out at runtime.
+ *
+ * HIDL is tried first: every device this module worked on before the AIDL
+ * backend existed has a HIDL GNSS HAL, and trying it first keeps them on that
+ * code even if their vendor image also has an AIDL HAL. AIDL is the fallback
+ * for vendors that ship only AIDL, such as the Moto G06's.
  */
 
 #include "gnss_backend.h"
@@ -26,7 +35,8 @@
 #include "msgid.h"
 
 static const gnss_backend *const gnss_backends[] = {
-	&gnss_backend_hidl
+	&gnss_backend_hidl,
+	&gnss_backend_aidl
 };
 
 static const gnss_backend *g_backend;
@@ -59,7 +69,8 @@ bool gnss_binder_init(const gnss_binder_callbacks *callbacks, void *user_data)
 
 	nyx_error(MSGID_NYX_HYBRIS_GPS_NO_HAL, 0,
 	          "No GNSS HAL: no android.hardware.gnss@x.y::IGnss/default on "
-	          "/dev/hwbinder");
+	          "/dev/hwbinder and no android.hardware.gnss.IGnss/default "
+	          "(version 2 or later) on /dev/binder");
 	return false;
 }
 

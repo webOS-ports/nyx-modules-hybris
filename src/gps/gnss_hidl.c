@@ -16,8 +16,8 @@
 
 /*
  * android.hardware.gnss HIDL IGnss client over libgbinder: the backend for
- * devices whose vendor image ships GNSS as HIDL (@1.0 to @2.1). gnss_binder.c
- * forwards the gnss_binder.h calls to it.
+ * devices whose vendor image ships GNSS as HIDL (@1.0 to @2.1). gnss_aidl.c
+ * covers vendors that ship it as AIDL only; gnss_binder.c picks between them.
  *
  * Why binder and not libhybris: the legacy gps.h HAL reached through
  * hw_get_module() only exists pre-Treble. On the Halium bases LuneOS targets,
