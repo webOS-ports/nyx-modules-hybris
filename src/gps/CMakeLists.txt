@@ -17,8 +17,8 @@
 include_directories(.)
 
 # This module reaches the GNSS HAL over binder rather than through libhybris,
-# so it needs gbinder rather than -lhardware. See the note at the top of
-# gnss_binder.c.
+# so it needs gbinder rather than -lhardware: HIDL in gnss_hidl.c, reached
+# through the backend table in gnss_binder.c.
 pkg_check_modules(GBINDER REQUIRED libgbinder)
 include_directories(${GBINDER_INCLUDE_DIRS})
 webos_add_compiler_flags(ALL ${GBINDER_CFLAGS_OTHER})
@@ -33,6 +33,6 @@ webos_add_compiler_flags(ALL ${GLIBUTIL_CFLAGS_OTHER})
 # so this has to build nyxGpsMain.module exactly as nyx-modules' serial module
 # does. The two never coexist: NYXMOD_OW_GPS selects one or the other.
 webos_build_nyx_module(GpsMain
-                       SOURCES gps.c gnss_binder.c
+                       SOURCES gps.c gnss_binder.c gnss_hidl.c
                        LIBRARIES ${GLIB2_LDFLAGS} ${PMLOG_LDFLAGS} ${NYXLIB_LDFLAGS}
                                  ${GBINDER_LDFLAGS} ${GLIBUTIL_LDFLAGS})
