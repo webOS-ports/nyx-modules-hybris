@@ -47,6 +47,7 @@
  */
 
 #include "gnss_backend.h"
+#include "gnss_aidl_parcel.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,7 @@
 #define AGNSS_IFACE_1_0 "android.hardware.gnss@1.0::IAGnss"
 #define AGNSS_CALLBACK_IFACE_1_0 "android.hardware.gnss@1.0::IAGnssCallback"
 #define AGNSS_RIL_IFACE_1_0 "android.hardware.gnss@1.0::IAGnssRil"
+#define AGNSS_RIL_IFACE_2_0 "android.hardware.gnss@2.0::IAGnssRil"
 #define AGNSS_RIL_CALLBACK_IFACE_1_0 "android.hardware.gnss@1.0::IAGnssRilCallback"
 #define GNSS_XTRA_IFACE_1_0 "android.hardware.gnss@1.0::IGnssXtra"
 #define GNSS_XTRA_CALLBACK_IFACE_1_0 "android.hardware.gnss@1.0::IGnssXtraCallback"
@@ -181,7 +183,9 @@ enum agnss_ril_tx {
 	AGNSS_RIL_TX_SET_REF_LOCATION = 2,
 	AGNSS_RIL_TX_SET_SET_ID = 3,
 	AGNSS_RIL_TX_UPDATE_NETWORK_STATE = 4,
-	AGNSS_RIL_TX_UPDATE_NETWORK_AVAILABILITY = 5
+	AGNSS_RIL_TX_UPDATE_NETWORK_AVAILABILITY = 5,
+	/* @2.0::IAGnssRil, the first method after the five of @1.0. */
+	AGNSS_RIL_TX_UPDATE_NETWORK_STATE_2_0 = 6
 };
 
 enum gnss_ni_tx {
@@ -311,6 +315,20 @@ typedef struct {
 } AGnssRefLocationHidl;
 
 /*
+ * android.hardware.gnss@2.0::IAGnssRil.NetworkAttributes: a uint64 handle, a
+ * bool, a bitfield<NetworkCapability> (uint16) and the APN as a hidl_string,
+ * whose 8-byte alignment puts it at offset 16.
+ */
+typedef struct {
+	guint64 networkHandle;
+	guint8 isConnected;
+	guint8 pad1;
+	guint16 capabilities;
+	guint32 pad2;
+	GBinderHidlString apn;
+} AGnssRilNetworkAttributesHidl;
+
+/*
  * android.hardware.gnss@1.0::IGnssNiCallback.GnssNiNotification.
  *
  * The two hidl_string members are 16 bytes on both 32- and 64-bit builds -
@@ -410,6 +428,10 @@ G_STATIC_ASSERT(sizeof(GnssNiNotificationHidl) == 64);
 G_STATIC_ASSERT(sizeof(AGnssStatusIpV4Hidl) == 8);
 G_STATIC_ASSERT(sizeof(AGnssRefLocationCellIDHidl) == 16);
 G_STATIC_ASSERT(sizeof(AGnssRefLocationHidl) == 20);
+G_STATIC_ASSERT(G_STRUCT_OFFSET(AGnssRilNetworkAttributesHidl, isConnected) == 8);
+G_STATIC_ASSERT(G_STRUCT_OFFSET(AGnssRilNetworkAttributesHidl, capabilities) == 10);
+G_STATIC_ASSERT(G_STRUCT_OFFSET(AGnssRilNetworkAttributesHidl, apn) == 16);
+G_STATIC_ASSERT(sizeof(AGnssRilNetworkAttributesHidl) == 32);
 G_STATIC_ASSERT(sizeof(GnssLocationHidl) == 64);
 G_STATIC_ASSERT(sizeof(GnssSvInfoHidl) == 24);
 G_STATIC_ASSERT(sizeof(GnssSvStatusHidl) == 4 + (24 * GNSS_BINDER_MAX_SVS));
@@ -428,6 +450,14 @@ typedef struct {
 	GBinderRemoteObject *ril_remote;
 	GBinderClient *ril_client;
 	GBinderLocalObject *ril_callback_object;
+	/*
+	 * The same object as ril_client, addressed as @2.0::IAGnssRil for the
+	 * methods @2.0 declares itself; NULL unless the HAL handed out a @2.0
+	 * RIL. net_apn is the APN last given to update_network_availability,
+	 * which updateNetworkState_2_0 carries.
+	 */
+	GBinderClient *ril_client_2_0;
+	char *net_apn;
 
 	GBinderRemoteObject *xtra_remote;
 	GBinderClient *xtra_client;
@@ -1288,6 +1318,10 @@ static void gnss_hidl_setup_extensions(void)
 	                          &g_gnss.ril_remote, &g_gnss.ril_client,
 	                          &g_gnss.ril_callback_object);
 
+	if (g_gnss.agnss_is_2_0 && g_gnss.ril_remote)
+		g_gnss.ril_client_2_0 = gbinder_client_new(g_gnss.ril_remote,
+		                                           AGNSS_RIL_IFACE_2_0);
+
 	/*
 	 * NI: network-initiated location requests. @2.0 requires
 	 * getExtensionGnssNi() to return null - its replacement is the different
@@ -1777,6 +1811,68 @@ static bool gnss_hidl_ril_set_set_id(uint16_t type, const char *set_id)
 	                                      AGNSS_RIL_TX_SET_SET_ID, req);
 }
 
+static const GBinderWriterField agnss_ril_network_attributes_f[] = {
+	GBINDER_WRITER_FIELD_HIDL_STRING(AGnssRilNetworkAttributesHidl, apn),
+	GBINDER_WRITER_FIELD_END()
+};
+
+static const GBinderWriterType agnss_ril_network_attributes_t = {
+	GBINDER_WRITER_STRUCT_NAME_AND_SIZE(AGnssRilNetworkAttributesHidl),
+	agnss_ril_network_attributes_f
+};
+
+/*
+ * @2.0::IAGnssRil::updateNetworkState_2_0(NetworkAttributes). A @2.0 HAL is
+ * free to answer the @1.0 updateNetworkState with false - Android never calls
+ * it on one - so this is the call that reaches such a HAL. MediaTek's
+ * gnss@2.1-impl-mediatek does exactly that: its @1.0 method is a stub returning
+ * false, only this one has a body.
+ *
+ * nyx has no network handles. Each network type gets its own fixed, nonzero
+ * one, the same as the AIDL backend sends, so that a HAL keeping track of
+ * networks by handle sees a disconnect for the same network that connected.
+ */
+static gboolean gnss_hidl_ril_update_network_state_2_0(bool connected, int type,
+                                                       bool roaming)
+{
+	GBinderLocalRequest *req;
+	GBinderWriter writer;
+	AGnssRilNetworkAttributesHidl *attrs;
+	const char *apn = g_gnss.net_apn ? g_gnss.net_apn : "";
+	const guint64 handle = (guint64) (type < 0 ? 0 : type) + 1;
+	const guint16 capabilities =
+		(guint16) gnss_aidl_network_capabilities(type, roaming);
+	gboolean ok;
+
+	req = gbinder_client_new_request(g_gnss.ril_client_2_0);
+	gbinder_local_request_init_writer(req, &writer);
+
+	/* The struct and its string go out as buffer objects: the writer owns them. */
+	attrs = gbinder_writer_new0(&writer, AGnssRilNetworkAttributesHidl);
+	attrs->networkHandle = handle;
+	attrs->isConnected = connected ? 1 : 0;
+	attrs->capabilities = capabilities;
+	attrs->apn.data.str = gbinder_writer_strdup(&writer, apn);
+	attrs->apn.len = (guint32) strlen(apn);
+	attrs->apn.owns_buffer = TRUE;
+
+	gbinder_writer_append_struct(&writer, attrs, &agnss_ril_network_attributes_t,
+	                             NULL);
+
+	/* This frees req, and attrs with it: the log below uses the locals. */
+	ok = gnss_hidl_client_transact_bool(g_gnss.ril_client_2_0,
+	                                    AGNSS_RIL_TX_UPDATE_NETWORK_STATE_2_0, req);
+
+	if (!ok)
+		nyx_warn(MSGID_NYX_HYBRIS_GPS_HAL_REFUSED, 0,
+		         "%s updateNetworkState_2_0(handle=%" G_GUINT64_FORMAT
+		         ", connected=%d, capabilities=0x%x, apn=\"%s\") returned false",
+		         gbinder_client_interface(g_gnss.ril_client_2_0),
+		         handle, connected, capabilities, apn);
+
+	return ok;
+}
+
 static bool gnss_hidl_ril_update_network_state(bool connected, int type, bool roaming)
 {
 	GBinderLocalRequest *req;
@@ -1789,6 +1885,12 @@ static bool gnss_hidl_ril_update_network_state(bool connected, int type, bool ro
 		return false;
 	}
 
+	/*
+	 * The @1.0 call goes first, on every HAL: a vendor that honours it (QTI's
+	 * @2.x impl does, through the same connection-status call as its @2.0
+	 * one) gets exactly what it got before. Only when it answers false and
+	 * the RIL is @2.0 does updateNetworkState_2_0 follow.
+	 */
 	req = gbinder_client_new_request(g_gnss.ril_client);
 	gbinder_local_request_init_writer(req, &writer);
 	gbinder_writer_append_bool(&writer, connected);
@@ -1797,6 +1899,13 @@ static bool gnss_hidl_ril_update_network_state(bool connected, int type, bool ro
 
 	ok = gnss_hidl_client_transact_bool(g_gnss.ril_client,
 	                                    AGNSS_RIL_TX_UPDATE_NETWORK_STATE, req);
+
+	if (!ok && g_gnss.ril_client_2_0) {
+		nyx_debug("@1.0 updateNetworkState(connected=%d, type=%d, roaming=%d) "
+		          "returned false, trying updateNetworkState_2_0",
+		          connected, type, roaming);
+		return gnss_hidl_ril_update_network_state_2_0(connected, type, roaming);
+	}
 
 	/*
 	 * A transport or HIDL failure has been logged by the helper already; this
@@ -1820,6 +1929,10 @@ static bool gnss_hidl_ril_update_network_availability(bool available, const char
 
 	if (!g_gnss.ril_client)
 		return false;
+
+	/* Kept for updateNetworkState_2_0, whose NetworkAttributes carry the APN. */
+	g_free(g_gnss.net_apn);
+	g_gnss.net_apn = g_strdup(apn);
 
 	req = gbinder_client_new_request(g_gnss.ril_client);
 	gbinder_local_request_init_writer(req, &writer);
@@ -2107,6 +2220,12 @@ static void gnss_hidl_cleanup(void)
 		gbinder_client_unref(g_gnss.ril_client);
 		g_gnss.ril_client = NULL;
 	}
+	if (g_gnss.ril_client_2_0) {
+		gbinder_client_unref(g_gnss.ril_client_2_0);
+		g_gnss.ril_client_2_0 = NULL;
+	}
+	g_free(g_gnss.net_apn);
+	g_gnss.net_apn = NULL;
 	if (g_gnss.xtra_client) {
 		gbinder_client_unref(g_gnss.xtra_client);
 		g_gnss.xtra_client = NULL;
