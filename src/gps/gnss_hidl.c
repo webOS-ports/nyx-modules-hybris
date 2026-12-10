@@ -492,6 +492,46 @@ static const char *const gnss_instances[] = {
 	"android.hardware.gnss@1.0::IGnss/default"
 };
 
+/*
+ * Every HIDL reply that generates a value is prefixed with the transport status
+ * word. Read and check it before the payload, or a failed call looks like a
+ * successful one returning garbage. A delivered reply that is not a plain
+ * answer is logged here, because the caller only sees FALSE and cannot tell
+ * it from the HAL answering false.
+ */
+static gboolean gnss_hidl_read_bool_reply(GBinderClient *client, guint32 code,
+                                          GBinderRemoteReply *reply)
+{
+	GBinderReader reader;
+	gint32 hidl_status = -1;
+	gboolean value = FALSE;
+
+	gbinder_remote_reply_init_reader(reply, &reader);
+
+	if (!gbinder_reader_read_int32(&reader, &hidl_status)) {
+		nyx_error(MSGID_NYX_HYBRIS_GPS_TRANSACT_ERR, 0,
+		          "%s transaction %u: reply carries no status",
+		          gbinder_client_interface(client), code);
+		return FALSE;
+	}
+
+	if (hidl_status != 0) {
+		nyx_error(MSGID_NYX_HYBRIS_GPS_TRANSACT_ERR, 0,
+		          "%s transaction %u: HIDL status %d",
+		          gbinder_client_interface(client), code, hidl_status);
+		return FALSE;
+	}
+
+	if (!gbinder_reader_read_bool(&reader, &value)) {
+		nyx_error(MSGID_NYX_HYBRIS_GPS_TRANSACT_ERR, 0,
+		          "%s transaction %u: reply carries no value",
+		          gbinder_client_interface(client), code);
+		return FALSE;
+	}
+
+	return value;
+}
+
 static gboolean gnss_hidl_transact_bool(guint32 code, GBinderLocalRequest *req)
 {
 	GBinderRemoteReply *reply;
@@ -507,24 +547,7 @@ static gboolean gnss_hidl_transact_bool(guint32 code, GBinderLocalRequest *req)
 	gbinder_local_request_unref(req);
 
 	if (reply) {
-		GBinderReader reader;
-		gint32 hidl_status = -1;
-		gboolean value = FALSE;
-
-		gbinder_remote_reply_init_reader(reply, &reader);
-
-		/*
-		 * Every HIDL reply that generates a value is prefixed with the
-		 * transport status word. Read and check it before the payload,
-		 * or a failed call looks like a successful one returning
-		 * garbage.
-		 */
-		if (gbinder_reader_read_int32(&reader, &hidl_status) &&
-		    hidl_status == 0 &&
-		    gbinder_reader_read_bool(&reader, &value)) {
-			result = value;
-		}
-
+		result = gnss_hidl_read_bool_reply(g_gnss.client, code, reply);
 		gbinder_remote_reply_unref(reply);
 	}
 
@@ -752,18 +775,7 @@ static gboolean gnss_hidl_client_transact_bool(GBinderClient *client,
 	gbinder_local_request_unref(req);
 
 	if (reply) {
-		GBinderReader reader;
-		gint32 hidl_status = -1;
-		gboolean value = FALSE;
-
-		gbinder_remote_reply_init_reader(reply, &reader);
-
-		if (gbinder_reader_read_int32(&reader, &hidl_status) &&
-		    hidl_status == 0 &&
-		    gbinder_reader_read_bool(&reader, &value)) {
-			result = value;
-		}
-
+		result = gnss_hidl_read_bool_reply(client, code, reply);
 		gbinder_remote_reply_unref(reply);
 	}
 
@@ -1769,9 +1781,13 @@ static bool gnss_hidl_ril_update_network_state(bool connected, int type, bool ro
 {
 	GBinderLocalRequest *req;
 	GBinderWriter writer;
+	gboolean ok;
 
-	if (!g_gnss.ril_client)
+	if (!g_gnss.ril_client) {
+		nyx_warn(MSGID_NYX_HYBRIS_GPS_HAL_REFUSED, 0,
+		         "updateNetworkState: no IAGnssRil client");
 		return false;
+	}
 
 	req = gbinder_client_new_request(g_gnss.ril_client);
 	gbinder_local_request_init_writer(req, &writer);
@@ -1779,8 +1795,22 @@ static bool gnss_hidl_ril_update_network_state(bool connected, int type, bool ro
 	gbinder_writer_append_int32(&writer, type);
 	gbinder_writer_append_bool(&writer, roaming);
 
-	return gnss_hidl_client_transact_bool(g_gnss.ril_client,
-	                                      AGNSS_RIL_TX_UPDATE_NETWORK_STATE, req);
+	ok = gnss_hidl_client_transact_bool(g_gnss.ril_client,
+	                                    AGNSS_RIL_TX_UPDATE_NETWORK_STATE, req);
+
+	/*
+	 * A transport or HIDL failure has been logged by the helper already; this
+	 * line names the arguments, so a HAL that simply answers false (rejecting
+	 * the network type, say) is told apart from one that never got the call.
+	 */
+	if (!ok)
+		nyx_warn(MSGID_NYX_HYBRIS_GPS_HAL_REFUSED, 0,
+		         "%s updateNetworkState(connected=%d, type=%d, roaming=%d) "
+		         "returned false",
+		         gbinder_client_interface(g_gnss.ril_client),
+		         connected, type, roaming);
+
+	return ok;
 }
 
 static bool gnss_hidl_ril_update_network_availability(bool available, const char *apn)
