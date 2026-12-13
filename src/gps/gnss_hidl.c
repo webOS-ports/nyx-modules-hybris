@@ -1953,31 +1953,37 @@ static bool gnss_hidl_xtra_inject_data(const char *data, int length)
 {
 	GBinderLocalRequest *req;
 	GBinderWriter writer;
-	char *copy;
-	gboolean ok;
+	GBinderHidlString *str;
+	char *buf;
 
 	if (!g_gnss.xtra_client || !data || length <= 0)
 		return false;
 
-	/*
-	 * injectXtraData takes a hidl_string, which is NUL-terminated on the wire,
-	 * while nyx hands us a pointer and a length. The payload is binary
-	 * ephemeris data rather than text, so copy it and terminate rather than
-	 * assuming the caller's buffer already is.
-	 */
-	copy = g_malloc(length + 1);
-	memcpy(copy, data, length);
-	copy[length] = '\0';
-
 	req = gbinder_client_new_request(g_gnss.xtra_client);
 	gbinder_local_request_init_writer(req, &writer);
-	gbinder_writer_append_hidl_string(&writer, copy);
 
-	ok = gnss_hidl_client_transact_bool(g_gnss.xtra_client,
-	                                    GNSS_XTRA_TX_INJECT_XTRA_DATA, req);
-	g_free(copy);
+	/*
+	 * injectXtraData takes a hidl_string, but the payload is binary orbit
+	 * data full of zero bytes. gbinder_writer_append_hidl_string() measures
+	 * its argument with strlen(), which cut the XTRA file down to the 4
+	 * bytes before its first zero, and QTI's HAL then refused it.
+	 * Build the hidl_string with its real length instead: the HAL reads
+	 * len bytes, and the buffer still ends in a NUL as hidl_string expects.
+	 * The writer owns both and frees them with req.
+	 */
+	buf = gbinder_writer_malloc(&writer, (gsize) length + 1);
+	memcpy(buf, data, (size_t) length);
+	buf[length] = '\0';
 
-	return ok;
+	str = gbinder_writer_new0(&writer, GBinderHidlString);
+	str->data.str = buf;
+	str->len = (guint32) length;
+	str->owns_buffer = TRUE;
+	gbinder_writer_append_struct(&writer, str, &gbinder_writer_type_hidl_string,
+	                             NULL);
+
+	return gnss_hidl_client_transact_bool(g_gnss.xtra_client,
+	                                      GNSS_XTRA_TX_INJECT_XTRA_DATA, req);
 }
 
 static bool gnss_hidl_ni_available(void)
